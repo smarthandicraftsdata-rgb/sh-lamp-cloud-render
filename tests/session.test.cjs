@@ -77,13 +77,33 @@ test('a consumed successor cannot be resurrected by its parent',async()=>{
  await rejected(refreshSession(s.refreshToken));
 });
 test('WebSocket auth separates database failures from rejected credentials',async()=>{
- const hub=new WebSocketHub(), original=prisma.device.findMany;
+ const hub=new WebSocketHub(), original=prisma.device.findMany, findUser=prisma.user.findUnique;
  const socket=()=>({readyState:WebSocket.OPEN,meta:{kind:'app',authenticated:false,authTimer:setTimeout(()=>{},10000)},close(code){this.code=code;clearTimeout(this.meta.authTimer);}});
+ const account=await user(),token=createAccessToken(account);
+ const refused=async(value,code)=>{
+  const ws=socket();
+  try{
+   await hub.authenticate(ws,{type:'auth',token:value});
+   assert.equal(ws.code,code);
+   assert.equal(ws.meta.authenticated,false);
+   assert.equal(hub.pendingAccounts.has(ws),false);
+   assert.equal(hub.appSockets.size,0);
+  } finally {clearTimeout(ws.meta.authTimer);}
+ };
+ let lookups=0;
  try {
-  prisma.device.findMany=async()=>{throw Error('simulated database outage');};
-  const temporary=socket();await hub.authenticate(temporary,{type:'auth',token:createAccessToken({id:crypto.randomUUID(),email:'test@example.invalid'})});assert.equal(temporary.code,1011);assert.equal(temporary.meta.authenticated,false);
-  const invalid=socket();await hub.authenticate(invalid,{type:'auth',token:'invalid-token-with-enough-characters'});assert.equal(invalid.code,4003);
- } finally {prisma.device.findMany=original;}
+  prisma.device.findMany=async()=>{lookups++;throw Error('simulated database outage');};
+  // A removed user must be refused before any device access.
+  await refused(createAccessToken({id:crypto.randomUUID(),email:'missing@example.invalid'}),4003);
+  await refused('invalid-token-with-enough-characters',4003);
+  assert.equal(lookups,0);
+  // An existing user must reach the failing device query and be allowed to retry.
+  await refused(token,1011);
+  assert.equal(lookups,1);
+  prisma.user.findUnique=async()=>{throw Error('simulated account lookup outage');};
+  await refused(token,1011);
+  assert.equal(lookups,1);
+ } finally {prisma.user.findUnique=findUser;prisma.device.findMany=original;}
 });
 test('HTTP refresh handler preserves its JSON contract and transient errors return 500',async()=>{
  const express=require('express');const {authRouter}=require('../dist/routes/authRoutes');const {errorHandler}=require('../dist/errors');

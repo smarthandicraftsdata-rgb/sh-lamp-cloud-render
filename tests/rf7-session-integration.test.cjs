@@ -52,16 +52,47 @@ test('slow shadow authentication does not block device ACKs or revoke legacy aut
  release({type:'authV2ShadowResult',protocol:'SH-AUTH-V1',deviceId,keyVersion:1,ok:false,code:'INVALID_PROOF',shadowOnly:true});await shadow;
  assert.equal(socket.meta.authenticated,true);assert.equal(hub.deviceSockets.get(lampId),socket);assert.equal(frames[0].shadowOnly,true);
 });
-test('concurrent app authentication cannot switch socket accounts',async()=>{
- const original=prisma.device.findMany,hub=new WebSocketHub(),socket=appSocket();let release,count=0;
- hub.send=()=>{};prisma.device.findMany=()=>{count++;return new Promise(r=>{release=r;});};
- const a={id:crypto.randomUUID(),email:'a@example.invalid'},b={id:crypto.randomUUID(),email:'b@example.invalid'};
- try{const pending=hub.authenticate(socket,{type:'auth',token:createAccessToken(a)});await hub.authenticate(socket,{type:'auth',token:createAccessToken(b)});assert.equal(count,1);release([]);await pending;assert.equal(socket.meta.userId,a.id);assert.equal(hub.appSockets.has(b.id),false);}
- finally{prisma.device.findMany=original;clearTimeout(socket.meta.authTimer);}
-});
-test('a closed handshake cannot publish authenticated access later',async()=>{
- const original=prisma.device.findMany,hub=new WebSocketHub(),socket=appSocket();let release;
- prisma.device.findMany=()=>new Promise(r=>{release=r;});
- try{const pending=hub.authenticate(socket,{type:'auth',token:createAccessToken({id:crypto.randomUUID(),email:'a@example.invalid'})});socket.readyState=WebSocket.CLOSED;release([]);await pending;assert.equal(socket.meta.authenticated,false);assert.equal(hub.appSockets.size,0);}
- finally{prisma.device.findMany=original;clearTimeout(socket.meta.authTimer);}
-});
+// This suite uses simulated database calls. Hold the device query open after
+// a valid account lookup so races exercise the intended handshake stage.
+async function handshakeFixture(check){
+ const original=prisma.device.findMany,findUser=prisma.user.findUnique;
+ const hub=new WebSocketHub(),socket=appSocket(),a={id:crypto.randomUUID(),email:'a@example.invalid'};
+ let release,count=0;
+ const users=[];
+ hub.send=()=>{};
+ prisma.user.findUnique=async({where})=>{users.push(where.id);return {id:where.id};};
+ prisma.device.findMany=()=>{count++;return new Promise(r=>{release=r;});};
+ const pending=hub.authenticate(socket,{type:'auth',token:createAccessToken(a)});
+ try{
+  await new Promise(r=>setImmediate(r));
+  assert.equal(typeof release,'function');
+  await check({hub,socket,a,pending,release});
+  assert.deepEqual(users,[a.id]);
+  assert.equal(count,1);
+  assert.equal(hub.pendingAccounts.size,0);
+ }finally{
+  release?.([]);await pending;
+  prisma.user.findUnique=findUser;prisma.device.findMany=original;clearTimeout(socket.meta.authTimer);
+ }
+}
+test('concurrent app authentication cannot switch socket accounts',()=>handshakeFixture(async({hub,socket,a,pending,release})=>{
+ const b={id:crypto.randomUUID(),email:'b@example.invalid'};
+ await hub.authenticate(socket,{type:'auth',token:createAccessToken(b)});
+ release([]);await pending;
+ assert.equal(socket.meta.userId,a.id);
+ assert.equal(hub.appSockets.has(b.id),false);
+}));
+test('a closed handshake cannot publish authenticated access later',()=>handshakeFixture(async({hub,socket,pending,release})=>{
+ socket.readyState=WebSocket.CLOSED;release([]);await pending;
+ assert.equal(socket.meta.authenticated,false);assert.equal(hub.appSockets.size,0);
+}));
+test('account deletion cancels an in-flight handshake before device results arrive',()=>handshakeFixture(async({hub,socket,a,pending,release})=>{
+ let terminated=false;
+ socket.terminate=()=>{terminated=true;};
+ hub.disconnectAccount(a.id);
+ assert.equal(terminated,true);
+ release([]);await pending;
+ assert.equal(socket.meta.authenticated,false);
+ assert.equal(socket.meta.userId,undefined);
+ assert.equal(hub.appSockets.size,0);
+}));
