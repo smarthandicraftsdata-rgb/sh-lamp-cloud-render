@@ -5,6 +5,7 @@ import { config } from "./config";
 import { prisma } from "./db";
 import { errorHandler, notFoundHandler } from "./errors";
 import { healthRouter } from "./routes/health";
+import { createDeletionRouter } from "./routes/accountDeletion";
 import { authRouter } from "./routes/authRoutes";
 import { homeRouter } from "./routes/homeRoutes";
 import { createDeviceRouter } from "./routes/deviceRoutes";
@@ -54,6 +55,7 @@ app.get("/", (_req, res) => {
 });
 app.use(healthRouter);
 app.use(authRouter);
+app.use(createDeletionRouter(hub));
 app.use(homeRouter);
 app.use(createDeviceRouter(hub));
 app.use(notFoundHandler);

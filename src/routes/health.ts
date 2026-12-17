@@ -12,6 +12,7 @@ healthRouter.get(
       ok: true,
       service: "sh-lamp-cloud-render",
       version: "0.1.1",
+      accountDeletion: "receipt-v1",
       time: new Date().toISOString()
     });
   })

@@ -143,6 +143,28 @@ function shouldAcceptState(currentRaw: Prisma.JsonValue | null | undefined, inco
 export class WebSocketHub {
   private readonly appServer = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
   private readonly deviceServer = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
+  private readonly pendingAccounts = new Map<ManagedSocket, string>();
+
+  disconnectAccount(userId: string): void {
+    for (const [socket, id] of this.pendingAccounts) {
+      if (id !== userId) continue;
+      this.pendingAccounts.delete(socket);
+      socket.terminate();
+    }
+    for (const socket of this.appSockets.get(userId) || []) {
+      if (socket.meta) {
+        socket.meta.authenticated = false;
+        socket.meta.accessibleLampIds?.clear();
+        socket.meta.userId = undefined;
+      }
+      socket.terminate();
+    }
+    this.appSockets.delete(userId);
+    for (const [command, context] of this.commandContexts) {
+      if (context.userId === userId) this.commandContexts.delete(command);
+    }
+  }
+
   private readonly appSockets = new Map<string, Set<ManagedSocket>>();
   private readonly deviceSockets = new Map<string, ManagedSocket>();
   private readonly deviceGenerationCounters = new Map<string, number>();
@@ -323,37 +345,47 @@ export class WebSocketHub {
       if (socket.meta.kind === "app") {
         const body = appAuthSchema.parse(parsed);
         const token = verifyAccessToken(body.token);
-        const devices = await prisma.device.findMany({
-          where: { OR: [{ ownerId: token.sub }, { home: { members: { some: { userId: token.sub } } } }] },
-          include: { state: true, home: true, room: true },
-          orderBy: { displayName: "asc" }
-        });
-        // Publish authentication only after async setup succeeds. An expired
-        // handshake or duplicate auth message cannot leak across accounts.
-        if(socket.readyState !== WebSocket.OPEN) return;
-        socket.meta.authenticated = true;
-        socket.meta.userId = token.sub;
-        clearTimeout(socket.meta.authTimer);
-        const sockets = this.appSockets.get(token.sub) || new Set<ManagedSocket>();
-        sockets.add(socket);
-        this.appSockets.set(token.sub, sockets);
-        // RF5.3: authorization for the lamps visible at authentication time is
-        // cached on this authenticated socket. Slider liveCommand frames no
-        // longer perform one Prisma authorization query per finger movement.
-        const checkedAt = Date.now();
-        socket.meta.accessibleLampIds = new Map(devices.map((device) => [
-          normalizeLampId(device.lampId),
-          { deviceId: device.id, checkedAt }
-        ]));
-        this.send(socket, {
-          type: "authOk",
-          connection: "app",
-          userId: token.sub,
-          devices: devices.map((device) => ({
-            ...device,
-            state: this.stateForApp(device.state)
-          }))
-        });
+        if (this.pendingAccounts.has(socket)) return;
+        this.pendingAccounts.set(socket, token.sub);
+        try {
+          const active = await prisma.user.findUnique({ where: { id: token.sub }, select: { id: true } });
+          if (!active) {
+            socket.close(4003, "Sign-in is no longer active");
+            return;
+          }
+          const visible = await prisma.device.findMany({
+            where: { OR: [{ ownerId: token.sub }, { home: { members: { some: { userId: token.sub } } } }] },
+            include: { state: true, home: true, room: true },
+            orderBy: { displayName: "asc" }
+          });
+          if (socket.readyState !== WebSocket.OPEN || this.pendingAccounts.get(socket) !== token.sub) return;
+          socket.meta.authenticated = true;
+          socket.meta.userId = token.sub;
+          clearTimeout(socket.meta.authTimer);
+          const sockets = this.appSockets.get(token.sub) || new Set<ManagedSocket>();
+          sockets.add(socket);
+          this.appSockets.set(token.sub, sockets);
+          const devices = visible;
+          // RF5.3: authorization for the lamps visible at authentication time is
+          // cached on this authenticated socket. Slider liveCommand frames no
+          // longer perform one Prisma authorization query per finger movement.
+          const checkedAt = Date.now();
+          socket.meta.accessibleLampIds = new Map(devices.map((device) => [
+            normalizeLampId(device.lampId),
+            { deviceId: device.id, checkedAt }
+          ]));
+          this.send(socket, {
+            type: "authOk",
+            connection: "app",
+            userId: token.sub,
+            devices: devices.map((device) => ({
+              ...device,
+              state: this.stateForApp(device.state)
+            }))
+          });
+        } finally {
+          this.pendingAccounts.delete(socket);
+        }
       } else {
         const body = deviceAuthSchema.parse(parsed);
         const lampId = normalizeLampId(body.lampId);
@@ -424,6 +456,7 @@ export class WebSocketHub {
       }
       const lampId = normalizeLampId(body.lampId);
       const deviceId = await this.ensureAppAccess(socket, lampId);
+      if (!socket.meta?.authenticated || !socket.meta.userId || socket.readyState !== WebSocket.OPEN) return;
       if (!deviceId) {
         this.send(socket, { type: "error", code: "DEVICE_NOT_FOUND", message: "Lamp is not accessible" });
         return;
